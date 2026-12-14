@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Trip Planner</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.css">
+<style>
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,sans-serif;background:#f6f7f9;color:#1d2330}
+header{padding:14px 16px;background:#1d2330;color:#fff;font-weight:700}
+main{max-width:720px;margin:0 auto;padding:14px}
+label{display:block;font-weight:600;margin:14px 0 6px}
+input[type=text]{width:100%;padding:10px;border:1px solid #c9ced8;border-radius:8px;font-size:16px}
+.chips{display:flex;flex-wrap:wrap;gap:8px}
+.chip{padding:8px 12px;border:1px solid #c9ced8;border-radius:20px;background:#fff;cursor:pointer;user-select:none}
+.chip.on{background:#2f6fed;color:#fff;border-color:#2f6fed}
+button.go{margin-top:18px;width:100%;padding:13px;font-size:16px;border:0;border-radius:8px;background:#2f6fed;color:#fff;font-weight:700}
+button.go:disabled{opacity:.6}
+#status{margin-top:10px;color:#555}
+#map{height:320px;border-radius:10px;margin:14px 0;display:none}
+.tabs{display:flex;gap:6px;flex-wrap:wrap}
+.stop{display:flex;gap:10px;background:#fff;border-radius:10px;padding:10px;margin:8px 0}
+.t{min-width:48px;font-weight:700}
+.n{color:#666;font-size:13px}
+.pin{width:24px;height:24px;border-radius:50%;color:#fff;font:700 12px/24px sans-serif;text-align:center;border:2px solid #fff}
+</style>
+</head>
+<body>
+<header>Trip Planner</header>
+<main>
+  <label for="where">Where to?</label>
+  <input id="where" type="text" placeholder="e.g. Sydney">
+  <label>How many days?</label>
+  <div class="chips" id="days"></div>
+  <label>What's the vibe? (pick one or more)</label>
+  <div class="chips" id="vibes"></div>
+  <button class="go" id="go">Build my plan</button>
+  <div id="status"></div>
+  <div id="map"></div>
+  <div class="tabs chips" id="tabs"></div>
+  <div id="plan"></div>
+  <p class="n">Data: OpenStreetMap contributors, Nominatim, Overpass.</p>
+</main>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.js"></script>
+<script>
+const VIBES = {
+  "Restaurants & cafés": {q:'["amenity"~"^(restaurant|cafe)$"]', meal:true},
+  "History & landmarks": {q:'["historic"~"^(monument|memorial|castle|ruins|building|fort)$"]'},
+  "Nature & views":      {q:'["tourism"="viewpoint"]'},
+  "Bars & live music":   {q:'["amenity"~"^(bar|pub|biergarten)$"]', night:true},
+  "Markets & shops":     {q:'["amenity"="marketplace"]'},
+  "Galleries & museums": {q:'["tourism"~"^(gallery|museum)$"]'},
+  "Parks & gardens":     {q:'["leisure"~"^(park|garden)$"]'}
+};
+const SLOTS = ["9:30","12:00","14:30","17:00","19:30"];
+const COLORS = ["#2f6fed","#e0562b","#2a9d5c","#8e44ad","#d4a017","#00838f","#c2185b"];
+const $ = id => document.getElementById(id);
+let nDays = 2, picked = new Set(), map, layer, plan = [];
+
+function chips(el, items, onTap, isOn){
+  el.innerHTML = "";
+  items.forEach(v => {
+    const c = document.createElement("div");
+    c.className = "chip" + (isOn(v) ? " on" : "");
+    c.textContent = v;
+    c.onclick = () => { onTap(v); chips(el, items, onTap, isOn); };
+    el.appendChild(c);
+  });
+}
+const dayOpts = [1,2,3,4,5];
+chips($("days"), dayOpts, v => nDays = v, v => v === nDays);
+const vibeNames = Object.keys(VIBES);
+chips($("vibes"), vibeNames, v => picked.has(v) ? picked.delete(v) : picked.add(v), v => picked.has(v));
+
+const esc = s => s.replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const dist = (a,b) => { const r=Math.PI/180, dx=(b.lon-a.lon)*Math.cos(a.lat*r), dy=b.lat-a.lat; return Math.hypot(dx,dy)*111; };
+
+async function geocode(q){
+  let j;
+  try {
+    const r = await fetch("https://nominatim.openstreetmap.org/search?format=json&limit=1&q=" + encodeURIComponent(q));
+    if (!r.ok) throw new Error();
+    j = await r.json();
+  } catch (e) {
+    throw new Error("Place search failed. If you opened this file directly, serve it over http(s) (e.g. GitHub Pages or a local server) and try again.");
+  }
+  if (!j.length) throw new Error("Couldn't find that place.");
+  return {lat:+j[0].lat, lon:+j[0].lon};
+}
+
+async function fetchPlaces(c, vibe){
+  const key = "tp:" + c.lat.toFixed(2) + "," + c.lon.toFixed(2) + ":" + vibe;
+  try { const hit = localStorage.getItem(key); if (hit) return JSON.parse(hit); } catch(e){}
+  const q = `[out:json][timeout:25];nwr(around:5000,${c.lat},${c.lon})[name]${VIBES[vibe].q};out center 80;`;
+  const MIRRORS = ["https://overpass-api.de/api/interpreter","https://overpass.kumi.systems/api/interpreter","https://overpass.private.coffee/api/interpreter"];
+  let j = null;
+  for (const url of MIRRORS) {
+    try {
+      const r = await fetch(url, {method:"POST", headers:{"Content-Type":"application/x-www-form-urlencoded"}, body:"data=" + encodeURIComponent(q)});
+      if (r.ok) { j = await r.json(); break; }
+    } catch (e) {}
+  }
+  if (!j) throw new Error("Place lookup is busy or blocked. Try again in a moment.");
+  const out = j.elements.map(e => {
+    const t = e.tags || {};
+    const score = (t.wikipedia||t.wikidata ? 3:0) + (t.website ? 1:0) + (t.opening_hours ? 1:0) + (t.description ? 1:0);
+    return {name:t.name, lat:e.lat ?? e.center?.lat, lon:e.lon ?? e.center?.lon, vibe, score};
+  }).filter(p => p.lat && p.lon);
+  out.sort((a,b) => b.score - a.score);
+  try { localStorage.setItem(key, JSON.stringify(out.slice(0,25))); } catch(e){}
+  return out.slice(0,25);
+}
+
+function build(pools, center, days){
+  const per = 4, want = per * days, chosen = [], seen = new Set();
+  let i = 0;
+  while (chosen.length < want && pools.some(p => i < p.length)) {
+    for (const p of pools) {
+      const x = p[i];
+      if (x && !seen.has(x.name) && chosen.length < want) { seen.add(x.name); chosen.push(x); }
+    }
+    i++;
+  }
+  // nearest-neighbour chain starting nearest the centre, then chunk into days
+  let cur = {...center}, left = chosen.slice(), chain = [];
+  while (left.length) {
+    left.sort((a,b) => dist(cur,a) - dist(cur,b));
+    cur = left.shift(); chain.push(cur);
+  }
+  const size = Math.ceil(chain.length / days), out = [];
+  for (let d = 0; d < days; d++) {
+    const stops = chain.slice(d*size, (d+1)*size);
+    stops.sort((a,b) => (VIBES[a.vibe].night?1:0) - (VIBES[b.vibe].night?1:0));
+    if (stops.length) out.push(stops);
+  }
+  return out;
+}
+
+function show(){
+  $("map").style.display = "block";
+  if (!map) { map = L.map("map"); L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {maxZoom:19, attribution:"© OpenStreetMap"}).addTo(map); }
+  chips($("tabs"), ["All days", ...plan.map((_,i) => "Day " + (i+1))], v => render(v === "All days" ? -1 : +v.split(" ")[1]-1), () => false);
+  render(-1);
+}
+function render(sel){
+  if (layer) layer.remove();
+  layer = L.layerGroup().addTo(map);
+  const pts = []; let html = "";
+  plan.forEach((stops, d) => {
+    if (sel !== -1 && sel !== d) return;
+    html += `<h3>Day ${d+1}</h3>`;
+    const line = [];
+    stops.forEach((s, k) => {
+      const ll = [s.lat, s.lon]; line.push(ll); pts.push(ll);
+      L.marker(ll, {icon:L.divIcon({className:"", html:`<div class="pin" style="background:${COLORS[d%7]}">${k+1}</div>`, iconSize:[24,24]})})
+        .bindPopup(esc(s.name)).addTo(layer);
+      html += `<div class="stop"><div class="t">${SLOTS[k] || ""}</div><div><b>${esc(s.name)}</b><div class="n">${esc(s.vibe)}</div></div></div>`;
+    });
+    L.polyline(line, {color:COLORS[d%7], weight:3, opacity:.7}).addTo(layer);
+  });
+  $("plan").innerHTML = html;
+  if (pts.length) map.fitBounds(pts, {padding:[30,30]});
+}
+
+$("go").onclick = async () => {
+  const where = $("where").value.trim();
+  if (!where) return $("status").textContent = "Enter a place first.";
+  const vibes = picked.size ? [...picked] : ["Restaurants & cafés","History & landmarks","Parks & gardens"];
+  $("go").disabled = true;
+  try {
+    $("status").textContent = "Finding " + where + "...";
+    const c = await geocode(where);
+    const pools = [];
+    for (const v of vibes) { $("status").textContent = "Looking up: " + v + "..."; pools.push(await fetchPlaces(c, v)); }
+    plan = build(pools, c, nDays);
+    if (!plan.length) throw new Error("No places found. Try other vibes or a bigger city.");
+    $("status").textContent = "";
+    show();
+  } catch (e) { $("status").textContent = e.message || "Something went wrong."; }
+  $("go").disabled = false;
+};
+</script>
+</body>
+</html>
